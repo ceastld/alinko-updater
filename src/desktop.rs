@@ -93,6 +93,8 @@ const RAI: &[&str] = &[
     "vcruntime140_1.dll",
     "onnxruntime.dll",
     "onnxruntime_providers_shared.dll",
+    "LICENSE-ONNXRuntime.txt",
+    "THIRD-PARTY-ONNXRuntime.txt",
 ];
 const OMNI: &[&str] = &["omnitrigger.exe", "LICENSE", "THIRD_PARTY_NOTICES.md"];
 
@@ -180,11 +182,32 @@ const ARG: &str = "--alinko-update-helper";
 pub struct Permit {
     pipe: ChildStdin,
     parent: File,
+    cleanup: Cancelled,
+}
+#[derive(Debug)]
+struct Cancelled(Option<(std::process::Child, PathBuf)>);
+impl Drop for Cancelled {
+    fn drop(&mut self) {
+        if let Some((mut child, dir)) = self.0.take() {
+            // 许可销毁时管道已关闭。仅清理未获授权、未写入文件的本次会话。
+            let _ = thread::Builder::new()
+                .name("update-cancel".into())
+                .spawn(move || {
+                    if child.wait().is_ok()
+                        && plain(&dir).is_ok()
+                        && matches!(dir.join("journal.jsonl").try_exists(), Ok(false))
+                    {
+                        let _ = fs::remove_dir_all(dir);
+                    }
+                });
+        }
+    }
 }
 impl Permit {
     /// 退出准备完成后调用。进程结束前保持排他锁。
     pub fn authorize(mut self, tray: bool) -> io::Result<()> {
         self.pipe.write_all(&[if tray { 2 } else { 1 }])?;
+        self.cleanup.0.take();
         std::mem::forget(self.parent);
         Ok(())
     }
@@ -278,6 +301,15 @@ pub fn prepare(
     fs::remove_file(path.join("package.zip"))?;
     let helper = path.join("helper.exe");
     fs::copy(&exe, &helper)?;
+    // 独立助手与当前应用使用同一套 app-local VC 运行库。
+    if p == Product::RaiShot {
+        for name in RAI
+            .iter()
+            .filter(|n| n.starts_with("msvcp") || n.starts_with("vcruntime"))
+        {
+            fs::copy(root.join(name), path.join(name))?;
+        }
+    }
     let mut child = Command::new(helper)
         .arg(ARG)
         .stdin(Stdio::piped())
@@ -285,8 +317,8 @@ pub fn prepare(
         .stderr(Stdio::null())
         .spawn()?;
     let mut pipe = child.stdin.take().unwrap();
-    serde_json::to_writer(&mut pipe, &(&m.release, config, files))?;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    pipe.write_all(&serde_json::to_vec(&(&m.release, config, files))?)?;
+    let deadline = Instant::now() + Duration::from_secs(90);
     while !path.join("ready").is_file() {
         if child.try_wait()?.is_some() || Instant::now() >= deadline {
             let _ = child.kill();
@@ -296,7 +328,11 @@ pub fn prepare(
         thread::sleep(Duration::from_millis(50));
     }
     stage.1 = true;
-    Ok(Permit { pipe, parent })
+    Ok(Permit {
+        pipe,
+        parent,
+        cleanup: Cancelled(Some((child, path))),
+    })
 }
 
 pub fn run_helper(p: Product) -> bool {
@@ -318,7 +354,9 @@ pub fn run_helper(p: Product) -> bool {
         return true;
     }
     if let Err(e) = apply(p, stage) {
-        let _ = fs::write(stage.join("error.txt"), e.to_string());
+        if let Ok(mut log) = File::create_new(stage.join("error.txt")) {
+            let _ = writeln!(log, "{e}");
+        }
     }
     true
 }
@@ -343,6 +381,11 @@ fn apply(p: Product, stage: &Path) -> io::Result<()> {
     let names: BTreeSet<_> = files.keys().cloned().collect();
     if required(p)?.iter().any(|s| !names.contains(*s)) || names.iter().any(|s| !allowed(p, s)) {
         return Err(invalid("安装文件无效"));
+    }
+    for (name, expected) in &files {
+        if digest(&stage.join("payload").join(name))? != *expected {
+            return Err(invalid("助手预检未通过"));
+        }
     }
     File::create_new(stage.join("ready"))?;
     let mut auth = [0];
@@ -423,4 +466,74 @@ fn apply(p: Product, stage: &Path) -> io::Result<()> {
         let _ = fs::remove_dir_all(stage.join(dir));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn archive_rejects_unknown_paths_duplicates_and_missing_files() {
+        for (extra, valid) in [
+            ("licenses/lib/LICENSE", true),
+            ("licenses/../x", false),
+            ("LICENSE", false),
+            ("licenses/con.txt", false),
+            ("config.json", false),
+            ("licenses/FILE", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = File::create_new(dir.path().join("package.zip")).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            for name in OMNI
+                .iter()
+                .copied()
+                .filter(|name| extra != "LICENSE" || *name != "omnitrigger.exe")
+                .chain(["licenses/file", extra])
+            {
+                if extra == "LICENSE" && name == "LICENSE" {
+                    continue;
+                }
+                zip.start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(b"test").unwrap();
+            }
+            zip.finish().unwrap();
+            assert_eq!(
+                extract(Product::OmniTrigger, dir.path(), "1.0.0").is_ok(),
+                valid,
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "通过公开网络下载正式发行包，仅校验解压，不执行"]
+    fn published_archives() {
+        for p in [Product::OmniTrigger, Product::RaiShot] {
+            let m: Manifest =
+                serde_json::from_slice(&metadata(&p.endpoint(), 262144).unwrap()).unwrap();
+            p.validate(&m).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut body = get(&m.download_url, 180).unwrap();
+            download(
+                body.as_reader(),
+                &dir.path().join("package.zip"),
+                m.size,
+                m.sha256.as_ref().unwrap(),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+            let (_, zip, _) = p.assets(&m.release).unwrap();
+            let sums = m
+                .sha256_url
+                .as_ref()
+                .or(m.sha256_sums_url.as_ref())
+                .unwrap();
+            let text = String::from_utf8(metadata(sums, 65536).unwrap()).unwrap();
+            assert!(text.lines().any(|row| row.ends_with(&zip)
+                && row.to_lowercase().contains(m.sha256.as_deref().unwrap())));
+            let files = extract(p, dir.path(), &m.release).unwrap();
+            println!("{p:?} {}: {} files", m.release, files.len());
+        }
+    }
 }
